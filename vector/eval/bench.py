@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import platform
 import time
 from pathlib import Path
 
@@ -24,6 +26,32 @@ from vector.index.base import normalize
 
 DEFAULT_OUT = REPO_ROOT / "results" / "phase4.jsonl"
 log = logging.getLogger(__name__)
+
+
+def synthetic(n: int, n_queries: int, dim: int = 128, latent: int = 16, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Offline stand-in for SIFT: clustered points on a `latent`-dimensional surface inside `dim` dimensions.
+
+    Real descriptors and embeddings are clustered and have far fewer degrees of freedom than
+    dimensions; uniform random vectors have neither, which makes them unrealistically hard.
+    """
+    rng = np.random.default_rng(seed)
+    centers, lift = rng.normal(size=(1000, latent)), rng.normal(size=(latent, dim))
+    queries_then_base = []
+    for count in (n_queries, n):  # queries first, so they don't depend on n
+        points = centers[rng.integers(0, len(centers), count)] + 0.5 * rng.normal(size=(count, latent))
+        queries_then_base.append((points @ lift + 0.1 * rng.normal(size=(count, dim))).astype(np.float32))
+    return queries_then_base[1], queries_then_base[0]
+
+
+def single_thread() -> None:
+    """Give every index one core: NumPy's BLAS and FAISS otherwise use as many as they find."""
+    from threadpoolctl import threadpool_limits
+
+    try:
+        import faiss  # noqa: F401 - must be loaded before the limit, or it isn't covered
+    except ImportError:
+        pass
+    threadpool_limits(1)
 
 
 def exact_top_k(base: np.ndarray, queries: np.ndarray, k: int, batch: int = 256) -> np.ndarray:
@@ -71,6 +99,7 @@ def format_row(row: dict, k: int) -> str:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--n", type=int, nargs="+", default=[10_000], help="base sizes, e.g. 10000 100000")
+    parser.add_argument("--data", choices=["sift1m", "synthetic"], default="sift1m")
     parser.add_argument("--queries", type=int, default=1000)
     parser.add_argument("--index", nargs="+", default=["flat", "hnsw-16-100-64", "faiss-hnsw-16-100-64"])
     parser.add_argument("--k", type=int, default=10)
@@ -81,18 +110,23 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     for spec in args.index:
         parse_index(spec, dim=1)  # fail fast on typos
-    info = git_info()
+    if any(spec.startswith("hnsw-jit") for spec in args.index):  # compile now, not inside a timed build
+        warm = parse_index("hnsw-jit-4-10-10", dim=8)
+        warm.add(np.random.default_rng(0).normal(size=(100, 8)))
+        warm.search(np.ones(8), 5)
+    single_thread()
+    info = {**git_info(), "machine": f"{platform.system()} {platform.machine()}, {os.cpu_count()} cores", "threads": 1}
 
     print(HEADER, flush=True)
     for n in args.n:
-        base, queries = load_sift(n, args.queries)
+        base, queries = (load_sift if args.data == "sift1m" else synthetic)(n, args.queries)
         truth = exact_top_k(base, queries, args.k)
         built: dict = {}
         for spec in args.index:
             log.info("n=%d %s: building", n, spec)
             index, build_seconds = build_index(spec, base, built)
             row = {
-                "dataset": "sift1m", "n": n, "dim": base.shape[1], "n_queries": len(queries),
+                "dataset": args.data, "n": n, "dim": base.shape[1], "n_queries": len(queries),
                 "k": args.k, "index": spec, "build_seconds": round(build_seconds, 3),
                 **benchmark(index, queries, truth, args.k),
                 **info, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
