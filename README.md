@@ -11,17 +11,18 @@ against exact search and FAISS on the [BEIR SciFact](https://github.com/beir-cel
 | Claim | Evidence |
 |---|---|
 | **HNSW from scratch** (`vector/index/hnsw.py`) matches **FAISS recall within 0.8 points** on SIFT1M and searches **8× faster than exact search at 250K vectors** (recall@10 0.97) | [Phase 4](#phase-4-speed-at-scale-exact-vs-our-hnsw-vs-faiss-sift1m), `results/phase4.jsonl` |
-| **25 retrieval configurations** on BEIR SciFact with paired significance tests: the embedding model is the only significant driver (**nDCG@10 0.645 → 0.713, p < 0.001**); re-ranking gave no significant gain | [Phase 2](#phase-2-chunking-strategy--chunk-size--embedding-model), [Phase 5](#phase-5-re-ranking-with-cross-encoders) |
+| **Compiled with Numba** (`vector/index/hnsw_jit.py`): the identical graph and results, built 9-30x faster, and searched **20x+ faster than exact search from 50K vectors** at 0.99+ recall on synthetic data | [Phase 9](#phase-9-compiling-the-index), `results/phase9_synthetic.jsonl` |
+| **30 retrieval configurations** on BEIR SciFact with paired significance tests: the embedding model is the only significant driver (**nDCG@10 0.645 → 0.713, p < 0.001**); re-ranking gave no significant gain | [Phase 2](#phase-2-chunking-strategy--chunk-size--embedding-model), [Phase 5](#phase-5-re-ranking-with-cross-encoders) |
 | **FastAPI RAG service**: persistent incremental indexing, API keys, rate limiting; **micro-batching raised throughput 3.2× (93 → 299 req/s)** and cut p99 from 698 to 359 ms at 64 clients | [Phases 6–7](#phase-6-the-search-service), `results/phase7.jsonl` |
 
 ## Architecture
 
 ```
 client ──► vector-search API (FastAPI)
-              ├──► Throttle (C++ / Redis token-bucket rate limiter)
-              ├──► embed query (sentence-transformers / OpenAI)
-              ├──► vector index (from-scratch HNSW | FAISS | exact)
-              ├──► re-rank (cross-encoder)
+              ├──► API key check, body limit, token-bucket rate limiter (in process)
+              ├──► embed query (bge-small, runs locally; micro-batched)
+              ├──► from-scratch HNSW index (compiled or pure Python)
+              ├──► optional re-rank (cross-encoder)
               └──► optional grounded answer (OpenAI)
 ```
 
@@ -211,6 +212,36 @@ Rows: `results/phase7.jsonl` (commits `4a5c027`, `a957bdd`, `1e5ccf6`). Reproduc
 
 `POST /answer` retrieves the top 5 documents, sends them to an OpenAI chat model as numbered sources with the instruction to answer only from them and cite [n], then checks every citation against the sources it sent; citations to non-existent sources are returned in `invalid_citations`. It's tested end to end with a fake client, and was run live once with `gpt-4.1-mini` ("Does vitamin D reduce the risk of colorectal cancer?": two valid citations, no invalid ones, about 1.3 s to embed, 0.2 s to search, 3.5 s to generate). **Live answers need `OPENAI_API_KEY` in `.env`**; start with `python -m vector.service --answer`.
 
+### Phase 9: compiling the index
+
+`vector/index/hnsw_jit.py` is the Phase 3 algorithm with the hot loops compiled by [Numba](https://numba.pydata.org): flat integer arrays instead of dicts, a stamp array instead of a `visited` set, one sorted beam instead of two heaps. The tests check that it builds **the same graph, returns the same ids and scores the same number of vectors** as the pure-Python version, and both read each other's saved files. So any speed difference is execution, not algorithm.
+
+Synthetic clustered vectors (128 dimensions, 16 underlying), 500 queries, k = 10, every index pinned to one thread, 4-core cloud VM:
+
+| Vectors | Exact (NumPy) | Compiled HNSW, ef 64 | Speedup over exact | Recall@10 | Build |
+|---:|---:|---:|---:|---:|---:|
+| 5,000 | 0.108 ms | 0.031 ms | 3.5x | 1.000 | 0.2 s |
+| 50,000 | 1.03 ms | 0.044 ms | 23x | 1.000 | 3.2 s |
+| 250,000 | 7.58 ms | 0.082 ms | 92x | 0.999 | 27 s |
+
+- **Speedup depends on size.** Exact search reads every vector, so it slows in step with the data; HNSW barely does. At SciFact's size (about 5K) the advantage is small however fast the code is.
+- **Synthetic data is easier than SIFT1M** (recall 0.999 here vs 0.974 there at the same settings), so these rows aren't comparable with Phase 4.
+- **Not a claim to beat FAISS.** The FAISS rows in the results file come from a pip build that loaded without AVX2/AVX-512 support on this machine.
+
+```bash
+.venv/bin/pip install -e '.[bench]'
+.venv/bin/python -m vector.eval.bench --data synthetic --queries 500 --n 5000 50000 250000 \
+    --index flat hnsw-jit-16-100-32 hnsw-jit-16-100-64 hnsw-jit-16-100-128 --out results/phase9_synthetic.jsonl
+```
+
+## Known limits
+
+- **Every add rewrites the whole saved index**, so adds get slower as the index grows. Concurrent adds share one save; a write-ahead log would be the next step.
+- **No update or delete.** Adding an existing id is ignored.
+- **Long documents are cut off.** The default setup embeds whole documents and bge-small reads 512 tokens; `POST /documents` reports `truncated_chunks`. Use `--chunker sentence-150-30` for long text.
+- **Many identical vectors** can leave some copies unreachable in the graph (the neighbor rule treats them as redundant).
+- **One process.** The index, lock and rate limiter live in memory, so a second server would have its own copies.
+
 ## Roadmap
 
 - [x] BEIR dataset loader
@@ -222,6 +253,7 @@ Rows: `results/phase7.jsonl` (commits `4a5c027`, `a957bdd`, `1e5ccf6`). Reproduc
 - [x] From-scratch HNSW index
 - [x] FAISS HNSW comparison (SIFT1M)
 - [x] Chunking × embedding-model sweep (MiniLM, bge-small, OpenAI)
+- [x] Compiled HNSW (Numba), same graph as the pure-Python version
 - [x] Re-ranking (measured: no significant gain)
 - [x] FastAPI service, persistence, incremental indexing
 - [x] Rate limiting and load testing (Throttle dropped; built-in token bucket)
