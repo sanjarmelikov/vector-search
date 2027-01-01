@@ -22,7 +22,7 @@ from vector.data.beir import DEFAULT_DATA_DIR, load_scifact
 from vector.eval.run import MODELS, parse_chunker
 from vector.index.hnsw import HNSWIndex
 from vector.rerank import RERANKERS, CrossEncoderReranker
-from vector.service.app import create_app
+from vector.service.app import COSTS, create_app
 from vector.service.ratelimit import TokenBucketLimiter
 from vector.service.store import SearchStore, recover_possible
 
@@ -37,6 +37,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-preload", action="store_true", help="start empty instead of loading SciFact")
     parser.add_argument("--rerank", action="store_true", help="enable cross-encoder re-ranking")
     parser.add_argument("--ef-search", type=int, default=128)
+    parser.add_argument("--index", choices=["jit", "python"], default="jit",
+                        help="HNSW compiled with Numba, or the readable pure-Python version (same results)")
     parser.add_argument("--answer", action="store_true", help="enable /answer (needs OPENAI_API_KEY in .env)")
     parser.add_argument("--rate", type=float, help="rate limit: tokens per second per client")
     parser.add_argument("--burst", type=float, help="rate limit: bucket capacity (default 2 x rate)")
@@ -49,6 +51,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-batching", action="store_true", help="embed each query alone (for comparison)")
     args = parser.parse_args(argv)
 
+    burst = args.burst or 2 * (args.rate or 0)
+    if args.rate:
+        offered = {"query": True, "query_rerank": args.rerank, "documents": not args.read_only, "answer": args.answer}
+        needed = max(COSTS[name] for name, on in offered.items() if on)
+        if burst < needed:
+            parser.error(f"--burst {burst:g} is below the cost of the most expensive enabled request ({needed})")
+    if args.index == "jit":
+        from vector.index.hnsw_jit import JitHNSWIndex as index_type
+    else:
+        index_type = HNSWIndex
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     embedder = MODELS[args.model]()
     chunker = parse_chunker(args.chunker)
@@ -57,10 +70,11 @@ def main(argv: list[str] | None = None) -> None:
 
     start = time.perf_counter()
     if (save_dir / "meta.json").exists() or recover_possible(save_dir):
-        store = SearchStore.load(save_dir, embedder, chunker, reranker=reranker, batch_queries=not args.no_batching)
+        store = SearchStore.load(save_dir, embedder, chunker, index_type, reranker=reranker,
+                                 batch_queries=not args.no_batching)
         log.info("loaded %d chunks from %s in %.1fs", len(store.chunks), save_dir, time.perf_counter() - start)
     else:
-        store = SearchStore(embedder, chunker, HNSWIndex(embedder.dim, M=16, ef_construction=100), reranker,
+        store = SearchStore(embedder, chunker, index_type(embedder.dim, M=16, ef_construction=100), reranker,
                             batch_queries=not args.no_batching)
         if not args.no_preload:
             # Build in the background so the server is reachable (and reports "building")
@@ -77,7 +91,7 @@ def main(argv: list[str] | None = None) -> None:
 
     limiter = None
     if args.rate:
-        limiter = TokenBucketLimiter(args.rate, args.burst or 2 * args.rate)
+        limiter = TokenBucketLimiter(args.rate, burst)
     answerer = None
     if args.answer:
         from vector.generate import OpenAIAnswerer

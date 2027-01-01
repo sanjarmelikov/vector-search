@@ -5,11 +5,13 @@ neighbor search using Hierarchical Navigable Small World graphs". Scores are
 cosine similarities (higher = closer), exactly as in FlatIndex, so the two are
 interchangeable and FlatIndex serves as the answer key.
 
-Lesson map (notes/STUDY_GUIDE.md, Phase 3):
-    _search_layer      Lessons 1–2: greedy walk (ef=1) and beam search (ef>1)
-    _insert            Lesson 3: build the graph by searching for each new point's neighbors
-    _select_neighbors  Lesson 4: keep neighbors that point in different directions
-    _random_level      Lesson 5: layers, the "highways"
+This version is written to be read; hnsw_jit.py is the same algorithm compiled.
+
+Where to look:
+    _search_layer      greedy walk (ef=1) and beam search (ef>1)
+    _insert            build the graph by searching for each new point's neighbors
+    _select_neighbors  keep neighbors that point in different directions
+    _random_level      layers, the "highways"
 """
 
 from __future__ import annotations
@@ -93,7 +95,7 @@ class HNSWIndex:
 
         Each layer is stored in "CSR" form: `nodes` (who is on the layer), `offsets`
         (where each node's links start), and `links` (all neighbor ids, end to end).
-        No pickle: loading a pickle can run arbitrary code (D16).
+        No pickle: loading a pickle can run arbitrary code.
         """
         arrays = {
             "vectors": self._vectors[: self._n],
@@ -146,7 +148,7 @@ class HNSWIndex:
     ) -> list[tuple[float, int]]:
         """Beam search on one layer. Returns the best `ef` nodes found, as (score, id), best first.
 
-        With ef=1 this is the greedy walk from Lesson 1: move to the best neighbor
+        With ef=1 this is a greedy walk: move to the best neighbor
         until none is better. A larger ef keeps several candidates alive, so one
         dead end (local maximum) doesn't end the search.
         """

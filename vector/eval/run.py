@@ -90,18 +90,22 @@ def parse_chunker(spec: str) -> Chunker:
 
 
 def parse_index(spec: str, dim: int) -> VectorIndex:
-    """'flat', or '<hnsw|faiss-hnsw>-<M>-<ef_construction>-<ef_search>', e.g. 'hnsw-16-200-64'."""
+    """'flat', or '<hnsw|hnsw-jit|faiss-hnsw>-<M>-<ef_construction>-<ef_search>', e.g. 'hnsw-16-200-64'."""
     if spec == "flat":
         return FlatIndex(dim)
     parts = spec.split("-")
     kind, params = "-".join(parts[:-3]), parts[-3:]
-    if kind not in ("hnsw", "faiss-hnsw") or len(params) != 3 or not all(p.isdigit() for p in params):
+    if kind not in ("hnsw", "hnsw-jit", "faiss-hnsw") or len(params) != 3 or not all(p.isdigit() for p in params):
         raise ValueError(f"bad index spec {spec!r}; try 'flat', 'hnsw-16-200-64' or 'faiss-hnsw-16-200-64'")
     m, ef_construction, ef_search = map(int, params)
     if kind == "faiss-hnsw":
         from vector.index.faiss_hnsw import FaissHNSWIndex  # optional dependency
 
         return FaissHNSWIndex(dim, M=m, ef_construction=ef_construction, ef_search=ef_search)
+    if kind == "hnsw-jit":
+        from vector.index.hnsw_jit import JitHNSWIndex  # optional dependency
+
+        return JitHNSWIndex(dim, M=m, ef_construction=ef_construction, ef_search=ef_search)
     return HNSWIndex(dim, M=m, ef_construction=ef_construction, ef_search=ef_search)
 
 

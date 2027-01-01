@@ -3,7 +3,7 @@ import pytest
 
 from vector.index import FlatIndex, HNSWIndex
 
-# The 6-point map from Lessons 1–2 (notes/STUDY_GUIDE.md, Phase 3).
+# A 6-point map small enough to walk by hand.
 POINTS = {"A": (0, 0), "B": (2, 0), "C": (4, 0), "D": (3, 1), "E": (6, 2), "F": (8, 3)}
 NAMES = list(POINTS)
 Q = (7, 3)
