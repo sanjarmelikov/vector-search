@@ -97,6 +97,23 @@ def benchmark(index, queries: np.ndarray, truth: np.ndarray, k: int) -> dict:
     }
 
 
+def benchmark_repeated(indexes: dict, queries: np.ndarray, truth: np.ndarray, k: int, repeat: int) -> dict:
+    """Time every index in turn, `repeat` times over, and take the median of each timing.
+
+    Interleaving means a slow moment on a shared machine hits every index, not just one.
+    `indexes` maps spec -> a function returning the index ready to search.
+    """
+    runs: dict[str, list[dict]] = {spec: [] for spec in indexes}
+    for _ in range(repeat):
+        for spec, get in indexes.items():
+            runs[spec].append(benchmark(get(), queries, truth, k))
+    return {
+        spec: {**rows[0], **{t: round(float(np.median([r[t] for r in rows])), 4)
+                             for t in ("search_p50_ms", "search_p99_ms", "qps")}}
+        for spec, rows in runs.items()
+    }
+
+
 HEADER = f"{'n':>9} {'index':<22} {'recall':>7} {'p50ms':>8} {'p99ms':>8} {'QPS':>9} {'scored':>8} {'build s':>8}"
 
 
@@ -115,6 +132,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--queries", type=int, default=1000)
     parser.add_argument("--index", nargs="+", default=["flat", "hnsw-16-100-64", "faiss-hnsw-16-100-64"])
     parser.add_argument("--k", type=int, default=10)
+    parser.add_argument("--repeat", type=int, default=1, help="time every index this many times, interleaved; report medians")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--no-save", action="store_true")
     args = parser.parse_args(argv)
@@ -134,13 +152,18 @@ def main(argv: list[str] | None = None) -> None:
         base, queries = DATA[args.data](n, args.queries)
         truth = exact_top_k(base, queries, args.k)
         built: dict = {}
+        build_times = {}
         for spec in args.index:
             log.info("n=%d %s: building", n, spec)
-            index, build_seconds = build_index(spec, base, built)
+            _, build_times[spec] = build_index(spec, base, built)
+        # build_index returns the shared graph again, set to this spec's ef_search.
+        ready = {spec: (lambda spec=spec: build_index(spec, base, built)[0]) for spec in args.index}
+        measured = benchmark_repeated(ready, queries, truth, args.k, args.repeat)
+        for spec in args.index:
             row = {
                 "dataset": args.data, "n": len(base), "dim": base.shape[1], "n_queries": len(queries),
-                "k": args.k, "index": spec, "build_seconds": round(build_seconds, 3),
-                **benchmark(index, queries, truth, args.k),
+                "k": args.k, "index": spec, "build_seconds": round(build_times[spec], 3),
+                "repeat": args.repeat, **measured[spec],
                 **info, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
             }
             print(format_row(row, args.k), flush=True)
