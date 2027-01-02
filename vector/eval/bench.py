@@ -43,6 +43,18 @@ def synthetic(n: int, n_queries: int, dim: int = 128, latent: int = 16, seed: in
     return queries_then_base[1], queries_then_base[0]
 
 
+def scifact_vectors(n: int, n_queries: int) -> tuple[np.ndarray, np.ndarray]:
+    """SciFact's documents (first n) and test claims, embedded with bge-small."""
+    from vector.data.beir import load_scifact
+    from vector.eval.run import MODELS, WholeDocumentChunker, prepare
+
+    prepared = prepare(load_scifact(), WholeDocumentChunker(), MODELS["bge-small"]())
+    return prepared.chunk_vectors[:n], prepared.query_vectors[:n_queries]
+
+
+DATA = {"sift1m": load_sift, "synthetic": synthetic, "scifact": scifact_vectors}
+
+
 def single_thread() -> None:
     """Give every index one core: NumPy's BLAS and FAISS otherwise use as many as they find."""
     from threadpoolctl import threadpool_limits
@@ -99,7 +111,7 @@ def format_row(row: dict, k: int) -> str:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--n", type=int, nargs="+", default=[10_000], help="base sizes, e.g. 10000 100000")
-    parser.add_argument("--data", choices=["sift1m", "synthetic"], default="sift1m")
+    parser.add_argument("--data", choices=sorted(DATA), default="sift1m")
     parser.add_argument("--queries", type=int, default=1000)
     parser.add_argument("--index", nargs="+", default=["flat", "hnsw-16-100-64", "faiss-hnsw-16-100-64"])
     parser.add_argument("--k", type=int, default=10)
@@ -119,14 +131,14 @@ def main(argv: list[str] | None = None) -> None:
 
     print(HEADER, flush=True)
     for n in args.n:
-        base, queries = (load_sift if args.data == "sift1m" else synthetic)(n, args.queries)
+        base, queries = DATA[args.data](n, args.queries)
         truth = exact_top_k(base, queries, args.k)
         built: dict = {}
         for spec in args.index:
             log.info("n=%d %s: building", n, spec)
             index, build_seconds = build_index(spec, base, built)
             row = {
-                "dataset": args.data, "n": n, "dim": base.shape[1], "n_queries": len(queries),
+                "dataset": args.data, "n": len(base), "dim": base.shape[1], "n_queries": len(queries),
                 "k": args.k, "index": spec, "build_seconds": round(build_seconds, 3),
                 **benchmark(index, queries, truth, args.k),
                 **info, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),

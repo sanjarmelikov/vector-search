@@ -23,11 +23,18 @@ class Reranker(Protocol):
 
 
 class CrossEncoderReranker:
-    def __init__(self, model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2", batch_size: int = 32):
+    def __init__(
+        self, model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2", batch_size: int = 32, half_precision: bool = False
+    ):
         # Imported here so the rest of the package works without torch installed.
         from sentence_transformers import CrossEncoder
 
-        self._model = CrossEncoder(model)
+        kwargs = {}
+        if half_precision:  # 16-bit weights: several times faster on CPUs with AMX, near-identical scores
+            import torch
+
+            kwargs["model_kwargs"] = {"torch_dtype": torch.bfloat16}
+        self._model = CrossEncoder(model, **kwargs)
         self.name = model
         self.batch_size = batch_size
 
@@ -37,6 +44,22 @@ class CrossEncoderReranker:
         pairs = [(query, p) for p in passages]
         scores = self._model.predict(pairs, batch_size=self.batch_size, show_progress_bar=False)
         return np.asarray(scores, dtype=np.float32)
+
+
+class RememberedScores:
+    """Scores each (query, passage) pair once, so several depths can be compared for the price of the deepest."""
+
+    def __init__(self, inner: Reranker):
+        self._inner, self.name = inner, inner.name
+        self._seen: dict[tuple[str, str], float] = {}
+        self.reused = False  # True if the last call skipped work, so its timing means nothing
+
+    def score(self, query: str, passages: list[str]) -> np.ndarray:
+        new = list(dict.fromkeys(p for p in passages if (query, p) not in self._seen))
+        self.reused = len(new) < len(set(passages))
+        if new:
+            self._seen.update({(query, p): float(s) for p, s in zip(new, self._inner.score(query, new))})
+        return np.array([self._seen[query, p] for p in passages], dtype=np.float32)
 
 
 def rerank(ids: list[int], scores: np.ndarray, depth: int) -> list[int]:
