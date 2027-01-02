@@ -9,6 +9,7 @@ C code, so threads do overlap in the heavy parts.
 from __future__ import annotations
 
 import hmac
+import math
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -66,6 +67,42 @@ STATIC = Path(__file__).parent / "static"
 COSTS = {"query": 1, "query_rerank": 5, "documents": 10, "answer": 20}
 
 
+class BodyLimit:
+    """Refuse bodies over `limit` bytes by counting what arrives.
+
+    The Content-Length header can't be trusted for this: a chunked request doesn't send one.
+    """
+
+    def __init__(self, app, limit: int):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        chunks, size, more = [], 0, True
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                return  # the client hung up
+            chunks.append(message.get("body", b""))
+            size += len(chunks[-1])
+            more = message.get("more_body", False)
+            if size > self.limit:
+                response = JSONResponse(status_code=413, content={"detail": "request body too large"})
+                return await response(scope, receive, send)
+        body = b"".join(chunks)
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, replay, send)
+
+
 def create_app(
     store: SearchStore,
     limiter: RateLimiter | None = None,
@@ -94,6 +131,8 @@ def create_app(
 
     app = FastAPI(title="vector-search", version="0.1.0", lifespan=lifespan)
 
+    app.add_middleware(BodyLimit, limit=max_body_bytes)  # runs after guard: no key, no reading
+
     @app.middleware("http")
     async def guard(request: Request, call_next):
         # 1. Size: refuse oversized bodies from the header, before reading them.
@@ -103,14 +142,15 @@ def create_app(
         # 2. Readiness: while the initial index builds, data endpoints answer 503 so load
         #    balancers and clients retry later instead of getting partial results.
         if not store.ready and request.url.path not in ("/health", "/livez", "/"):
-            return JSONResponse(status_code=503, content={"detail": "index is still building"},
+            detail = "index build failed; see the server log" if store.build_failed else "index is still building"
+            return JSONResponse(status_code=503, content={"detail": detail},
                                 headers={"Retry-After": "10"})
         # 3. Authentication (everything except the health check and the static search page,
         #    which holds no data; the page sends the key with its own API calls).
         if api_keys and request.url.path not in ("/health", "/livez", "/"):
-            given = request.headers.get("x-api-key", "")
+            given = request.headers.get("x-api-key", "").encode()  # bytes: the str version rejects non-ASCII
             # compare_digest takes the same time whether the first or last character differs
-            if not any(hmac.compare_digest(given, k) for k in api_keys):
+            if not any(hmac.compare_digest(given, k.encode()) for k in api_keys):
                 return JSONResponse(status_code=401, content={"detail": "missing or invalid API key"},
                                     headers={"WWW-Authenticate": "ApiKey"})
         return await call_next(request)
@@ -125,6 +165,8 @@ def create_app(
         if limiter is None:
             return
         decision = limiter.allow(client_id(request), cost)
+        if math.isinf(decision.retry_after):  # costs more than a full bucket: waiting won't help
+            raise HTTPException(status_code=429, detail="this request costs more than the rate limit ever allows")
         if not decision.allowed:
             raise HTTPException(
                 status_code=429,
@@ -144,7 +186,7 @@ def create_app(
     @app.get("/health")
     def health() -> JSONResponse:
         # Readiness: 200 only once the index is built (route traffic here only then).
-        status = "ok" if store.ready else "building"
+        status = "ok" if store.ready else "failed" if store.build_failed else "building"
         return JSONResponse(status_code=200 if store.ready else 503, content={"status": status, **store.stats()})
 
     @app.post("/query")
@@ -180,10 +222,11 @@ def create_app(
         if read_only:
             raise HTTPException(status_code=403, detail="this server is read-only")
         charge(request, COSTS["documents"])
-        added = store.add_documents(documents_from_payload([d.model_dump() for d in body.documents]))
-        if save_dir is not None and added:
-            store.save(save_dir)  # persist before acknowledging, so a crash can't lose the write
-        return {"added_chunks": added, **store.stats()}
+        docs = documents_from_payload([d.model_dump() for d in body.documents])
+        added = store.add_documents(docs)
+        if save_dir is not None:
+            store.persist(save_dir)  # before acknowledging, so a crash can't lose the write
+        return {"added_chunks": added, "truncated_chunks": store.count_truncated(docs), **store.stats()}
 
     @app.exception_handler(ValueError)
     def bad_value(_: Request, exc: ValueError) -> JSONResponse:

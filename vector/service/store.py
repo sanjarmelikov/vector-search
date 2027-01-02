@@ -10,6 +10,8 @@ runs, so without the lock a query could see a half-linked node.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import shutil
 import threading
 import time
@@ -21,9 +23,13 @@ from vector.chunking import Chunk, Chunker, chunk_documents
 from vector.data.beir import Document
 from vector.embed.base import Embedder
 from vector.eval.metrics import dedupe_docs
+from vector.index.base import VectorIndex
 from vector.index.hnsw import HNSWIndex
 from vector.rerank import Reranker, rerank
 from vector.service.batching import EmbeddingBatcher
+
+
+log = logging.getLogger(__name__)
 
 
 class RWLock:
@@ -78,7 +84,7 @@ class SearchStore:
         self,
         embedder: Embedder,
         chunker: Chunker,
-        index: HNSWIndex | None = None,
+        index: VectorIndex | None = None,
         reranker: Reranker | None = None,
         k_chunks: int = 100,
         rerank_depth: int = 50,
@@ -96,7 +102,12 @@ class SearchStore:
         # answers 503 "building" until then (alive, but not ready).
         self.ready = True
         self.build_progress: tuple[int, int] | None = None  # (documents done, total) while building
+        self.build_failed = False  # the initial build died: stay "not ready" instead of serving part of the data
         self._lock = RWLock()
+        # One save at a time: two saves would overwrite each other's temporary files.
+        self._save_lock = threading.RLock()
+        self._version = 0  # goes up with every change; compared with what's on disk
+        self._saved: tuple[Path, int] | None = None  # (directory, version) of the last complete save
         # Model inference isn't guaranteed thread-safe (especially on Apple's GPU), so one at a time.
         self._model_lock = threading.Lock()
         # One add at a time, so two requests can't both add the same new document.
@@ -122,6 +133,7 @@ class SearchStore:
                 self.chunks.extend(chunks)
                 for d in new:
                     self.titles[d.doc_id] = d.title
+                self._version += 1
             return len(chunks)
 
     # ---- reads ----
@@ -169,9 +181,19 @@ class SearchStore:
                 self.add_documents(docs[start : start + batch])
             if save_dir is not None:
                 self.save(save_dir)
+        except Exception:
+            self.build_failed = True
+            log.exception("index build failed; restart the server to try again")
+            raise
         finally:
             self.build_progress = None
-            self.ready = True
+        self.ready = True
+
+    def count_truncated(self, docs: list[Document]) -> int:
+        """How many chunks of `docs` are longer than the model reads (their tails can't be found by search)."""
+        texts = [c.text for c in chunk_documents(docs, self.chunker)]
+        with self._model_lock:  # the tokenizer belongs to the model
+            return sum(n > self.embedder.max_tokens for n in self.embedder.count_tokens(texts)) if texts else 0
 
     def stats(self) -> dict:
         with self._lock.read():
@@ -184,6 +206,18 @@ class SearchStore:
 
     # ---- persistence ----
 
+    def persist(self, directory: Path) -> None:
+        """Make sure everything added so far is on disk before returning.
+
+        Compares versions instead of asking "did this request add something?", so a retry
+        after a failed save writes the data the first attempt couldn't. When many adds wait
+        here together, the first save covers them all and the rest return at once.
+        """
+        needed = self._version
+        with self._save_lock:
+            if self._saved is None or self._saved[0] != Path(directory) or self._saved[1] < needed:
+                self.save(directory)
+
     def save(self, directory: Path) -> None:
         """Write the index and chunk table to `directory`, replacing any previous save atomically.
 
@@ -192,12 +226,16 @@ class SearchStore:
         A crash at any point leaves a complete save in one of the three places, and
         `recover()` (run by load) finishes or rolls back the swap.
         """
-        directory = Path(directory)
+        with self._save_lock:
+            self._save(Path(directory))
+
+    def _save(self, directory: Path) -> None:
         tmp, old = _sibling(directory, ".tmp"), _sibling(directory, ".old")
         recover(directory)  # finish any swap a previous crash interrupted
         shutil.rmtree(tmp, ignore_errors=True)  # never mix in a half-written earlier attempt
         tmp.mkdir(parents=True)
         with self._lock.read():
+            version = self._version
             self.index.save(tmp / "index.npz")
             meta = {
                 "embedder": self.embedder.name,
@@ -205,14 +243,23 @@ class SearchStore:
                 "chunks": [asdict(c) for c in self.chunks],
                 "titles": self.titles,
             }
+        # fsync: a rename can reach the disk before the file contents do, so without it a
+        # power cut could leave the new name pointing at empty files.
+        _fsync(tmp / "index.npz")
         (tmp / "meta.json").write_text(json.dumps(meta))
+        _fsync(tmp / "meta.json")
+        _fsync(tmp)
         if directory.exists():
             directory.rename(old)
         tmp.rename(directory)  # readers see the old save or the new one, never a mix
+        _fsync(directory.parent)
+        self._saved = (directory, version)
         shutil.rmtree(old, ignore_errors=True)
 
     @classmethod
-    def load(cls, directory: Path, embedder: Embedder, chunker: Chunker, **kwargs) -> SearchStore:
+    def load(
+        cls, directory: Path, embedder: Embedder, chunker: Chunker, index_type=HNSWIndex, **kwargs
+    ) -> SearchStore:
         directory = Path(directory)
         recover(directory)
         try:
@@ -224,12 +271,22 @@ class SearchStore:
                 f"saved index was built with {meta['embedder']} / {meta['chunker']}, "
                 f"not {embedder.name} / {chunker.name}; rebuild it"
             )
-        store = cls(embedder, chunker, index=HNSWIndex.load(directory / "index.npz"), **kwargs)
+        store = cls(embedder, chunker, index=index_type.load(directory / "index.npz"), **kwargs)
         store.chunks = [Chunk(**c) for c in meta["chunks"]]
         store.titles = meta["titles"]
         if len(store.chunks) != len(store.index):
             raise ValueError("saved chunk table and index disagree; rebuild it")
+        store._saved = (directory, store._version)
         return store
+
+
+def _fsync(path: Path) -> None:
+    """Wait until a file (or a directory's list of names) is physically on disk."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _sibling(directory: Path, suffix: str) -> Path:

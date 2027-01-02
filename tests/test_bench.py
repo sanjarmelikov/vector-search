@@ -23,3 +23,16 @@ def test_benchmark_exact_index_has_perfect_recall():
     flat.add(base)
     row = benchmark(flat, queries, exact_top_k(base, queries, k=10), k=10)
     assert row["recall@10"] == 1.0 and row["qps"] > 0 and row["scored_mean"] is None
+
+
+def test_repeated_benchmark_uses_each_specs_own_ef_search():
+    from vector.eval.bench import benchmark_repeated, exact_top_k, synthetic
+    from vector.eval.run import build_index
+
+    base, queries = synthetic(800, 20, dim=16, latent=8)
+    built: dict = {}
+    specs = ["flat", "hnsw-4-20-10", "hnsw-4-20-100"]  # the two HNSWs share one graph
+    ready = {s: (lambda s=s: build_index(s, base, built)[0]) for s in specs}
+    out = benchmark_repeated(ready, queries, exact_top_k(base, queries, 10), 10, repeat=2)
+    assert out["flat"]["recall@10"] == 1.0
+    assert out["hnsw-4-20-10"]["scored_mean"] < out["hnsw-4-20-100"]["scored_mean"]

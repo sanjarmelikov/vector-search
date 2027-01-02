@@ -34,7 +34,7 @@ from vector.embed.base import Embedder
 from vector.embed.cache import DEFAULT_CACHE_DIR, cached_embed
 from vector.eval.metrics import dedupe_docs, evaluate, per_query_ndcg
 from vector.index import FlatIndex, HNSWIndex, VectorIndex
-from vector.rerank import RERANKERS, Reranker, rerank
+from vector.rerank import RERANKERS, RememberedScores, Reranker, rerank
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUT = REPO_ROOT / "results" / "phase1.jsonl"
@@ -63,10 +63,10 @@ def _openai_small() -> Embedder:
     return OpenAIEmbedder("text-embedding-3-small")
 
 
-def _load_reranker(name: str) -> Reranker:
+def _load_reranker(name: str, half_precision: bool = False) -> Reranker:
     from vector.rerank import CrossEncoderReranker
 
-    return CrossEncoderReranker(RERANKERS[name])
+    return CrossEncoderReranker(RERANKERS[name], half_precision=half_precision)
 
 
 MODELS: dict[str, Callable[[], Embedder]] = {
@@ -90,18 +90,22 @@ def parse_chunker(spec: str) -> Chunker:
 
 
 def parse_index(spec: str, dim: int) -> VectorIndex:
-    """'flat', or '<hnsw|faiss-hnsw>-<M>-<ef_construction>-<ef_search>', e.g. 'hnsw-16-200-64'."""
+    """'flat', or '<hnsw|hnsw-jit|faiss-hnsw>-<M>-<ef_construction>-<ef_search>', e.g. 'hnsw-16-200-64'."""
     if spec == "flat":
         return FlatIndex(dim)
     parts = spec.split("-")
     kind, params = "-".join(parts[:-3]), parts[-3:]
-    if kind not in ("hnsw", "faiss-hnsw") or len(params) != 3 or not all(p.isdigit() for p in params):
+    if kind not in ("hnsw", "hnsw-jit", "faiss-hnsw") or len(params) != 3 or not all(p.isdigit() for p in params):
         raise ValueError(f"bad index spec {spec!r}; try 'flat', 'hnsw-16-200-64' or 'faiss-hnsw-16-200-64'")
     m, ef_construction, ef_search = map(int, params)
     if kind == "faiss-hnsw":
         from vector.index.faiss_hnsw import FaissHNSWIndex  # optional dependency
 
         return FaissHNSWIndex(dim, M=m, ef_construction=ef_construction, ef_search=ef_search)
+    if kind == "hnsw-jit":
+        from vector.index.hnsw_jit import JitHNSWIndex  # optional dependency
+
+        return JitHNSWIndex(dim, M=m, ef_construction=ef_construction, ef_search=ef_search)
     return HNSWIndex(dim, M=m, ef_construction=ef_construction, ef_search=ef_search)
 
 
@@ -196,7 +200,8 @@ def evaluate_index(
             start = time.perf_counter()
             scores = reranker.score(dataset.queries[query_id], [chunks[i].text for i in ids[:rerank_depth]])
             ids = rerank(ids, scores, rerank_depth)
-            rerank_latencies.append(time.perf_counter() - start)
+            if not getattr(reranker, "reused", False):
+                rerank_latencies.append(time.perf_counter() - start)
         # Several chunks can share a document; keep each doc's best rank.
         results[query_id] = dedupe_docs(chunks[i].doc_id for i in ids)
 
@@ -292,7 +297,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--per-query", action="store_true", help="also record each query's nDCG@10")
     parser.add_argument("--rerank", nargs="+", default=["none"], choices=["none", *RERANKERS],
                         help="cross-encoder(s) to re-order the top chunks with")
-    parser.add_argument("--rerank-depth", type=int, default=50, help="how many top chunks to re-rank")
+    parser.add_argument("--rerank-depth", type=int, nargs="+", default=[50],
+                        help="how many top chunks to re-rank; with several, pairs are scored once and only the deepest is timed")
+    parser.add_argument("--rerank-half", action="store_true", help="run cross-encoders in 16-bit precision")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -302,7 +309,7 @@ def main(argv: list[str] | None = None) -> None:
         parse_index(spec, dim=1)
     dataset = load_scifact()
     embedder = MODELS[args.model]()
-    rerankers = {name: None if name == "none" else _load_reranker(name) for name in args.rerank}
+    rerankers = {name: None if name == "none" else _load_reranker(name, args.rerank_half) for name in args.rerank}
     info = git_info()
 
     print("\n" + HEADER)  # rows print as they finish; HNSW builds can take minutes
@@ -312,16 +319,21 @@ def main(argv: list[str] | None = None) -> None:
         for spec in args.index:
             for rr_name in args.rerank:
                 reranker = rerankers[rr_name]
-                row = evaluate_index(
-                    dataset, chunker, embedder, prepared, spec, args.k_chunks, built,
-                    args.per_query, reranker, args.rerank_depth,
-                )
-                row.update(info, timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"))
-                print(format_row(row), flush=True)
-                if not args.no_save:
-                    args.out.parent.mkdir(parents=True, exist_ok=True)
-                    with open(args.out, "a") as f:
-                        f.write(json.dumps(row) + "\n")
+                depths = sorted(args.rerank_depth, reverse=True) if reranker else [0]
+                if len(depths) > 1:
+                    reranker = RememberedScores(reranker)
+                for depth in depths:  # deepest first
+                    row = evaluate_index(
+                        dataset, chunker, embedder, prepared, spec, args.k_chunks, built,
+                        args.per_query, reranker, depth,
+                    )
+                    row.update(info, rerank_half=args.rerank_half if reranker else None,
+                               timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"))
+                    print(format_row(row), flush=True)
+                    if not args.no_save:
+                        args.out.parent.mkdir(parents=True, exist_ok=True)
+                        with open(args.out, "a") as f:
+                            f.write(json.dumps(row) + "\n")
 
     if info["dirty"]:
         print("\nwarning: uncommitted changes; commit before recording numbers you plan to publish")

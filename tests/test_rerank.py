@@ -62,3 +62,22 @@ def test_selector_can_tell_reranked_rows_apart():
     assert matches(plain, "bge-small:whole:flat:none") and not matches(rr, "bge-small:whole:flat:none")
     assert matches(rr, "bge-small:whole:flat:ms-marco") and not matches(plain, "bge-small:whole:flat:ms-marco")
     assert matches(plain, "bge-small:whole") and matches(rr, "bge-small:whole")
+
+
+def test_remembered_scores_match_and_skip_repeated_work():
+    from vector.rerank import RememberedScores
+
+    class Counting:
+        name = "fake"
+        pairs = 0
+
+        def score(self, query, passages):
+            self.pairs += len(passages)
+            return np.array([len(p) for p in passages], dtype=np.float32)
+
+    inner = Counting()
+    scores = RememberedScores(inner)
+    assert scores.score("q", ["a", "bbb", "a"]).tolist() == [1, 3, 1] and not scores.reused
+    assert scores.score("q", ["bbb"]).tolist() == [3] and scores.reused
+    assert scores.score("other", ["a"]).tolist() == [1] and not scores.reused
+    assert inner.pairs == 3

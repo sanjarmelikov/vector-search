@@ -25,7 +25,7 @@ sudo apt-get install -y iptables-persistent && sudo netfilter-persistent save
 
 ## 3. Deploy
 ```bash
-git clone -b hardening https://github.com/sanjarmelikov/vector-search.git && cd vector-search
+git clone https://github.com/sanjarmelikov/vector-search.git && cd vector-search
 export DOMAIN=<ip-with-dashes>.sslip.io      # e.g. 129-146-10-20.sslip.io
 docker compose -f deploy/docker-compose.prod.yml up -d --build
 ```
