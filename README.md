@@ -11,8 +11,8 @@ against exact search and FAISS on the [BEIR SciFact](https://github.com/beir-cel
 | Claim | Evidence |
 |---|---|
 | **HNSW from scratch** (`vector/index/hnsw.py`) matches **FAISS recall within 0.8 points** on SIFT1M and searches **8× faster than exact search at 250K vectors** (recall@10 0.97) | [Phase 4](#phase-4-speed-at-scale-exact-vs-our-hnsw-vs-faiss-sift1m), `results/phase4.jsonl` |
-| **Compiled with Numba** (`vector/index/hnsw_jit.py`): the identical graph and results, built 9-30x faster, and searched **20x+ faster than exact search from 50K vectors** at 0.99+ recall on synthetic data | [Phase 9](#phase-9-compiling-the-index), `results/phase9_synthetic.jsonl` |
-| **30 retrieval configurations** on BEIR SciFact with paired significance tests: the embedding model is the only significant driver (**nDCG@10 0.645 → 0.713, p < 0.001**); re-ranking gave no significant gain | [Phase 2](#phase-2-chunking-strategy--chunk-size--embedding-model), [Phase 5](#phase-5-re-ranking-with-cross-encoders) |
+| **Compiled with Numba** (`vector/index/hnsw_jit.py`): the identical graph and results, built 9-30x faster, and searched **9x faster than exact search on SciFact's 5,183 documents** (recall@10 0.95) and 20x+ faster from 50K synthetic vectors | [Phase 9](#phase-9-compiling-the-index), `results/phase9_*.jsonl` |
+| **30 retrieval configurations** on BEIR SciFact with paired significance tests: the embedding model is the only significant driver (**nDCG@10 0.645 → 0.713, p < 0.001**); re-ranking gave no significant gain | [Phase 2](#phase-2-chunking-strategy--chunk-size--embedding-model), [Phase 5](#phase-5-re-ranking-with-cross-encoders), [Phase 10](#phase-10-12-embedding-model-and-re-ranking-configurations) |
 | **FastAPI RAG service**: persistent incremental indexing, API keys, rate limiting; **micro-batching raised throughput 3.2× (93 → 299 req/s)** and cut p99 from 698 to 359 ms at 64 clients | [Phases 6–7](#phase-6-the-search-service), `results/phase7.jsonl` |
 
 ## Architecture
@@ -216,6 +216,16 @@ Rows: `results/phase7.jsonl` (commits `4a5c027`, `a957bdd`, `1e5ccf6`). Reproduc
 
 `vector/index/hnsw_jit.py` is the Phase 3 algorithm with the hot loops compiled by [Numba](https://numba.pydata.org): flat integer arrays instead of dicts, a stamp array instead of a `visited` set, one sorted beam instead of two heaps. The tests check that it builds **the same graph, returns the same ids and scores the same number of vectors** as the pure-Python version, and both read each other's saved files. So any speed difference is execution, not algorithm.
 
+SciFact's 5,183 documents embedded with bge-small (384 dimensions), 300 test claims, k = 10, one thread, medians of 15 interleaved repeats on a 4-core cloud VM:
+
+| Index | Recall@10 | Search p50 | Speedup over exact |
+|---|---:|---:|---:|
+| Exact (NumPy) | 1.000 | 0.416 ms | |
+| Pure-Python HNSW, ef 22 | 0.953 | 0.350 ms | 1.2x |
+| Compiled HNSW, ef 22 | 0.953 | 0.047 ms | **8.9x** |
+| Compiled HNSW, ef 50 | 0.988 | 0.087 ms | 4.8x |
+| Compiled HNSW, ef 100 | 0.997 | 0.163 ms | 2.6x |
+
 Synthetic clustered vectors (128 dimensions, 16 underlying), 500 queries, k = 10, every index pinned to one thread, 4-core cloud VM:
 
 | Vectors | Exact (NumPy) | Compiled HNSW, ef 64 | Speedup over exact | Recall@10 | Build |
@@ -230,8 +240,32 @@ Synthetic clustered vectors (128 dimensions, 16 underlying), 500 queries, k = 10
 
 ```bash
 .venv/bin/pip install -e '.[bench]'
+.venv/bin/python -m vector.eval.bench --data scifact --queries 300 --n 5183 --repeat 15 \
+    --index flat hnsw-16-200-22 hnsw-jit-16-200-22 hnsw-jit-16-200-50 hnsw-jit-16-200-100 --out results/phase9_scifact.jsonl
 .venv/bin/python -m vector.eval.bench --data synthetic --queries 500 --n 5000 50000 250000 \
     --index flat hnsw-jit-16-100-32 hnsw-jit-16-100-64 hnsw-jit-16-100-128 --out results/phase9_synthetic.jsonl
+```
+
+### Phase 10: 12 embedding-model and re-ranking configurations
+
+The full grid behind Phase 5's conclusion: two embedding models, each with no re-ranker, ms-marco-MiniLM at depth 20 / 50 / 100, and bge-reranker-base at depth 20 / 50. nDCG@10 on 300 SciFact test claims, exact search, cross-encoders in 16-bit precision:
+
+| First stage | No re-ranking | ms-marco @ 20 | @ 50 | @ 100 | bge-reranker @ 20 | @ 50 |
+|---|---:|---:|---:|---:|---:|---:|
+| MiniLM, fixed-100-20 | 0.674 | 0.706 | 0.696 | 0.692 | 0.660 | 0.627 |
+| bge-small, whole docs | 0.713 | 0.707 | 0.696 | 0.695 | 0.720 | 0.714 |
+
+- **The embedding model is the larger driver.** Switching MiniLM to bge-small adds +0.039 (p = 0.004). The best re-ranking gain is +0.032, for MiniLM with ms-marco at depth 20 (p = 0.015, or 0.06 after Holm correction across the 5 tested).
+- **Re-ranking can hurt.** bge-reranker at depth 50 lowered MiniLM's score by 0.047 (Holm p = 0.04).
+- **With bge-small, no re-ranker makes a detectable difference** (all Holm p = 1.0).
+
+```bash
+for m in "minilm --chunker fixed-100-20" "bge-small --chunker whole"; do
+  O="--rerank-half --per-query --out results/phase10.jsonl"
+  .venv/bin/python -m vector.eval.run --model $m --rerank none ms-marco-minilm bge-reranker --rerank-depth 20 50 $O
+  .venv/bin/python -m vector.eval.run --model $m --rerank ms-marco-minilm --rerank-depth 100 $O
+done
+.venv/bin/python -m vector.eval.compare results/phase10.jsonl --base minilm:fixed-100-20:flat:none
 ```
 
 ## Known limits
